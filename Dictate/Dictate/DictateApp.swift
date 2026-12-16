@@ -49,6 +49,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let dictateManager = DictateManager()
     private var eventMonitor: Any?
     private let keyboardTap = KeyboardTap()
+    private var pressedAt: TimeInterval = 0
     private var hotkeyWasDown = false
     private var inputMonitor: Any?
 
@@ -146,10 +147,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // picker on many Macs. Hotkey + Space ends hands-free (see setupKeyboardTap).
         if pressedNow {
             if !dictateManager.isRecording && !dictateManager.isProcessing {
+                pressedAt = event.timestamp
                 dictateManager.startRecording()
             }
         } else if releasedNow && dictateManager.isRecording && !dictateManager.isHandsFree {
-            dictateManager.stopRecording()
+            if dictateManager.hotkey == .fn && event.timestamp - pressedAt < 0.3 {
+                dictateManager.discardShortTap()
+            } else {
+                dictateManager.stopRecording()
+            }
         }
     }
 }

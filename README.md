@@ -108,10 +108,14 @@ API keys saved at `~/.groq-api-key` and `~/.elevenlabs-api-key`. Auto-Correct al
 
 ### Text not pasting
 1. Enable **Accessibility** permission for Dictate.app
-2. Enable **Automation** permission for System Events (System Settings → Privacy & Security → Automation → Dictate → System Events)
+2. Keep the destination focused after releasing the hotkey. Dictate checks the app and, where available, the window and field. If focus changes, copy the text from **History**.
+3. With **Save to Clipboard** off, Dictate restores the previous clipboard, including images and files, unless you copied something else. If a format cannot be preserved, use **History**.
+
+### Recover a failed dictation
+**Retry to History** sends the last failed recording to the original provider for batch transcription. The result goes to **History** without pasting. After microphone failure only the captured portion is available. The audio stays in memory until retry succeeds, you choose **Discard**, another failure replaces it, or Dictate quits. Esc cancels a recording without saving it. Fn taps under 0.3 seconds are ignored on release.
 
 ### AirPods: no audio or poor quality
-Keep **Microphone** on **Mac Microphone**. Recording from AirPods switches them into Bluetooth headset mode, which sounds worse and sometimes delivers no audio at all. If a microphone stays silent, Dictate stops within about a second and shows an error.
+Keep **Microphone** on **Mac Microphone**. Recording from AirPods switches them into Bluetooth headset mode, which sounds worse and sometimes delivers no audio at all. If a microphone stops delivering audio buffers, Dictate stops within about a second and shows an error.
 
 ### "API Key missing"
 Click the menu bar icon → "Set" → enter your Groq API key.

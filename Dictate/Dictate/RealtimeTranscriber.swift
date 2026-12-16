@@ -292,7 +292,7 @@ final class RealtimeTranscriber: NSObject, URLSessionWebSocketDelegate {
                 continuation.resume(returning: Result(text: transcript, hadIntermediateCommit: hadIntermediateCommit))
             }
         case "warning":
-            appLog.notice("realtime warning: \((json["warning"] as? String) ?? "unknown", privacy: .public)")
+            appLog.notice("realtime service reported a warning")
         default:
             if let message = json["error"] as? String {
                 fail(RealtimeError.server(type: type, message: message))

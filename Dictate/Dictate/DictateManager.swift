@@ -178,6 +178,7 @@ class DictateManager: ObservableObject {
     // MARK: - Private
     private let audioRecorder = AudioRecorder()
     private let livePreview = LivePreviewPanel()
+    private var liveStarted = false
     private var liveTranscriber: RealtimeTranscriber?
     private let liveFinishTimeout: TimeInterval = 4
     private var dictationID = 0
@@ -203,6 +204,9 @@ class DictateManager: ObservableObject {
         .appendingPathComponent(".dictate-vocab.json")
 
     private let historyMax = 5
+    private var recordingProvider: TranscriptionProvider = .groq
+    private var failedAudio: (samples: [Int16], provider: TranscriptionProvider)?
+    @Published private(set) var canRetry = false
 
     // MARK: - Init
     init() {
@@ -232,6 +236,16 @@ class DictateManager: ObservableObject {
 
     private func loadApiKeys() {
         for provider in TranscriptionProvider.allCases where provider.keyProvider == provider {
+            let path = apiKeyPath(for: provider).path
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+               attrs[.type] as? FileAttributeType == .typeRegular,
+               let mode = attrs[.posixPermissions] as? Int, mode & 0o077 != 0 {
+                do {
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+                } catch {
+                    appLog.error("could not restrict API key file permissions")
+                }
+            }
             if let envKey = ProcessInfo.processInfo.environment[provider.environmentKey], !envKey.isEmpty {
                 apiKeys[provider] = envKey
             } else if let key = try? String(contentsOf: apiKeyPath(for: provider), encoding: .utf8)
@@ -347,7 +361,7 @@ class DictateManager: ObservableObject {
     // MARK: - Issues
     /// Makes a problem visible: menu bar icon, menu row, sound, notification (if allowed) and log.
     func reportIssue(_ message: String, warning: Bool = false) {
-        appLog.error("\(warning ? "warning" : "error", privacy: .public): \(message, privacy: .public)")
+        appLog.error("\(warning ? "warning" : "error", privacy: .public): \(message, privacy: .private)")
         lastIssue = DictateIssue(message: message, isWarning: warning, date: Date())
         if warning {
             SoundGenerator.shared.playWarningSound()
@@ -389,6 +403,7 @@ class DictateManager: ObservableObject {
         dictationID += 1
         cancelRequested = false
         isHandsFree = false
+        recordingProvider = provider
         isRecording = true
         setKeyCaptureActive?(true)
         playStartSound()
@@ -403,22 +418,81 @@ class DictateManager: ObservableObject {
         }
     }
 
-    /// The microphone delivered no audio: stop now instead of after the user has spoken.
+    /// Stop immediately and offer recovery of any captured speech.
     private func handleMicrophoneStall(_ device: String) {
         guard isRecording else { return }
-        abortRecording()
+        let samples = abortRecording()
+        if let samples, samples.count >= 4800 {
+            preserveForRetry(samples, provider: recordingProvider)
+            reportIssue("Microphone interrupted. Retry the captured portion from the menu.")
+            return
+        }
         let hint = microphone == .system
             ? " Bluetooth headsets often fail here; choose Microphone → Mac Microphone."
             : ""
         reportIssue("\(device) delivers no audio. Try again.\(hint)")
     }
 
-    private func abortRecording() {
+    func discardShortTap() {
+        guard isRecording, !isHandsFree else { return }
+        abortRecording()
+    }
+
+    private func preserveForRetry(_ samples: [Int16], provider: TranscriptionProvider) {
+        failedAudio = (samples, provider)
+        canRetry = true
+    }
+
+    func discardRetry() {
+        failedAudio = nil
+        canRetry = false
+    }
+
+    private func remember(_ text: String) {
+        history.insert(text, at: 0)
+        if history.count > historyMax { history.removeLast() }
+    }
+
+    func retryRecording() {
+        guard !isProcessing, !isRecording, let failedAudio else { return }
+        dictationID += 1
+        let id = dictationID
+        isProcessing = true
+        cancelRequested = false
+        setKeyCaptureActive?(true)
+        processingTask = Task {
+            defer {
+                if id == dictationID {
+                    setKeyCaptureActive?(false)
+                    isProcessing = false
+                    processingTask = nil
+                }
+            }
+            do {
+                let text = try await transcribeBatch(failedAudio.samples, with: failedAudio.provider)
+                guard !aborted else { return }
+                guard !text.isEmpty else {
+                    reportIssue("No text returned. You can retry again.")
+                    return
+                }
+                remember(text)
+                discardRetry()
+                lastIssue = nil
+                showNotification(title: "Dictate", body: "Recovered text is in History.")
+            } catch {
+                if !aborted { reportIssue("Retry failed. Check your connection and try again.") }
+            }
+        }
+    }
+
+    @discardableResult
+    private func abortRecording() -> [Int16]? {
         isRecording = false
         isHandsFree = false
-        _ = audioRecorder.stopRecording()
+        let samples = audioRecorder.stopRecording()
         endLiveTranscription()
         setKeyCaptureActive?(false)
+        return samples
     }
 
     private func startLiveTranscription() {
@@ -432,16 +506,32 @@ class DictateManager: ObservableObject {
             guard let self, let transcriber, self.liveTranscriber === transcriber else { return }
             self.livePreview.update(committed: committed, partial: partial)
         }
-        transcriber.onFailure = { [weak self, weak transcriber] error in
+        transcriber.onFailure = { [weak self, weak transcriber] _ in
             guard let self, let transcriber, self.liveTranscriber === transcriber else { return }
-            appLog.error("live stream failed while recording: \(error.localizedDescription, privacy: .public)")
+            appLog.error("live stream failed while recording")
             self.livePreview.setNote("Live preview lost, transcribing on release")
         }
         liveTranscriber = transcriber
         audioRecorder.onSamples = { [weak transcriber] samples in
             transcriber?.append(samples)
         }
-        transcriber.start()
+        // append() buffers locally until the socket opens. A short Fn tap never
+        // needs a network connection, and we keep the first syllable.
+        if hotkey == .fn {
+            let id = dictationID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.dictationID == id, self.isRecording else { return }
+                self.beginLiveStream()
+            }
+        } else {
+            beginLiveStream()
+        }
+    }
+
+    private func beginLiveStream() {
+        guard let liveTranscriber, !liveStarted else { return }
+        liveStarted = true
+        liveTranscriber.start()
         livePreview.show()
     }
 
@@ -450,6 +540,7 @@ class DictateManager: ObservableObject {
         audioRecorder.onSamples = nil
         liveTranscriber?.cancel()
         liveTranscriber = nil
+        liveStarted = false
         livePreview.hide()
     }
 
@@ -457,6 +548,7 @@ class DictateManager: ObservableObject {
     func enterHandsFree() {
         guard isRecording, !isHandsFree else { return }
         isHandsFree = true
+        beginLiveStream()
         if liveTranscriber == nil {
             livePreview.show()
         }
@@ -473,11 +565,7 @@ class DictateManager: ObservableObject {
     /// Esc: drops the recording, or stops a running transcription before anything is pasted.
     func cancelDictation() {
         if isRecording {
-            isRecording = false
-            isHandsFree = false
-            _ = audioRecorder.stopRecording()
-            endLiveTranscription()
-            setKeyCaptureActive?(false)
+            abortRecording()
             playStopSound()
             appLog.notice("dictation cancelled while recording")
         } else if isProcessing {
@@ -501,8 +589,11 @@ class DictateManager: ObservableObject {
         playStopSound()
 
         let id = dictationID
+        let audioData = audioRecorder.stopRecording()
+        let target = PasteTarget()
         processingTask = Task {
-            await processRecording(id: id)
+            guard !aborted, id == dictationID else { return }
+            await processRecording(id: id, samples: audioData, target: target)
         }
     }
 
@@ -511,7 +602,7 @@ class DictateManager: ObservableObject {
         Task.isCancelled || cancelRequested
     }
 
-    private func processRecording(id: Int) async {
+    private func processRecording(id: Int, samples: [Int16]?, target: PasteTarget?) async {
         defer {
             // A cancelled run must not tear down a newer dictation.
             if dictationID == id {
@@ -522,7 +613,7 @@ class DictateManager: ObservableObject {
             }
         }
 
-        guard let audioData = audioRecorder.stopRecording() else {
+        guard let audioData = samples else {
             reportIssue("No audio recorded. Check the microphone input.")
             return
         }
@@ -533,9 +624,11 @@ class DictateManager: ObservableObject {
             return
         }
 
+        let provider = recordingProvider
         var text: String
         var warning: String?
         if let transcriber = liveTranscriber {
+            beginLiveStream()
             livePreview.setFinishing()
             do {
                 let result = try await transcriber.finish(timeout: liveFinishTimeout)
@@ -546,18 +639,21 @@ class DictateManager: ObservableObject {
                     do {
                         text = try await transcribeBatch(audioData, with: .elevenLabs)
                     } catch {
+                        if aborted { return }
+                        preserveForRetry(audioData, provider: provider)
                         warning = "Batch check failed (\(Self.describe(error))). Pasted the live transcript, which may miss words."
                     }
                 }
             } catch {
                 if aborted { return }
                 // The full recording is still here, so a failed stream costs only time.
-                appLog.error("live transcription failed, falling back to batch: \(error.localizedDescription, privacy: .public)")
+                appLog.error("live transcription failed, falling back to batch")
                 do {
                     text = try await transcribeBatch(audioData, with: .elevenLabs)
                     warning = "Live transcription failed (\(Self.describe(error))). Used the normal ElevenLabs transcription instead."
                 } catch let batchError {
                     if aborted { return }
+                    preserveForRetry(audioData, provider: provider)
                     reportIssue("Transcription failed (ElevenLabs): \(Self.describe(batchError))")
                     return
                 }
@@ -567,6 +663,7 @@ class DictateManager: ObservableObject {
                 text = try await transcribeBatch(audioData, with: provider)
             } catch {
                 if aborted { return }
+                preserveForRetry(audioData, provider: provider)
                 reportIssue("Transcription failed (\(provider.shortName)): \(Self.describe(error))")
                 return
             }
@@ -575,6 +672,7 @@ class DictateManager: ObservableObject {
         if aborted { return }
 
         guard !text.isEmpty else {
+            preserveForRetry(audioData, provider: provider)
             reportIssue("\(provider.shortName) returned no text. Nothing was pasted.", warning: true)
             return
         }
@@ -594,16 +692,13 @@ class DictateManager: ObservableObject {
 
         if aborted { return }
 
-        history.insert(text, at: 0)
-        if history.count > historyMax {
-            history.removeLast()
-        }
+        remember(text)
 
         livePreview.hide()
         // Our own Cmd+V must not pass through the key capture, and Esc no longer applies.
         setKeyCaptureActive?(false)
         let pasted = (needsLeadingSpace(before: text) ? " " : "") + text
-        if let pasteError = pasteText(pasted, keepInClipboard: saveToClipboard) {
+        if let pasteError = pasteText(pasted, target: target, keepInClipboard: saveToClipboard) {
             reportIssue(pasteError)
             return
         }
@@ -639,6 +734,7 @@ class DictateManager: ObservableObject {
         watchState = CorrectionWatchState(element: element, pasted: pasted,
                                           caret: FocusedText.selectedRange(of: element)?.location)
         correctionWatch = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
             let deadline = Date().addingTimeInterval(180)
             while !Task.isCancelled, Date() < deadline {
                 guard let self, self.sampleCorrectionWatch() else { break }
@@ -747,64 +843,56 @@ class DictateManager: ObservableObject {
     }
 
     /// Pastes via Cmd+V. Returns an error message when pasting could not be triggered.
-    private func pasteText(_ text: String, keepInClipboard: Bool) -> String? {
-        guard !text.isEmpty else { return nil }
-
-        let pasteboard = NSPasteboard.general
-        let previous = pasteboard.string(forType: .string)
-
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-
+    private func pasteText(_ text: String, target: PasteTarget?, keepInClipboard: Bool) -> String? {
+        let board = NSPasteboard.general
         guard AXIsProcessTrusted() else {
-            return "Accessibility permission missing, so the text could not be pasted. It is in the clipboard and in History. Enable Dictate in System Settings → Privacy & Security → Accessibility."
+            return "Enable Accessibility for Dictate. Your text is in History."
         }
-
-        Thread.sleep(forTimeInterval: 0.1)
-
+        let snapshot = keepInClipboard ? nil : ClipboardSnapshot(board)
+        guard keepInClipboard || snapshot != nil else {
+            return "Could not preserve the clipboard. Your text is in History."
+        }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else {
+            return "Paste unavailable. Your text is in History."
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        guard let target, target.isCurrent() else {
+            return "Focus changed. Copy your text from History."
+        }
+        if let snapshot, snapshot.changeCount != board.changeCount {
+            return "Clipboard changed. Your text is in History."
+        }
+        let cleared = board.clearContents()
+        guard board.setString(text, forType: .string) else {
+            snapshot?.restore(board, ifUnchangedSince: cleared)
+            return "Clipboard unavailable. Your text is in History."
+        }
+        let written = board.changeCount
         lastSyntheticPaste = Date()
-        let process = Process()
-        let stderr = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "tell application \"System Events\" to keystroke \"v\" using command down"]
-        process.standardError = stderr
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return "Paste failed: \(error.localizedDescription). The text is in the clipboard and in History."
+        down.postToPid(target.pid)
+        up.postToPid(target.pid)
+        if let snapshot {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                snapshot.restore(board, ifUnchangedSince: written)
+            }
         }
-
-        if process.terminationStatus != 0 {
-            let detail = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return "Paste failed (\(detail.isEmpty ? "osascript exit \(process.terminationStatus)" : detail)). The text is in the clipboard and in History. Allow Dictate to control System Events in System Settings → Privacy & Security → Automation."
-        }
-
-        guard !keepInClipboard else { return nil }
-
-        // Restore the previous clipboard after the paste went through.
-        Thread.sleep(forTimeInterval: 0.15)
-        pasteboard.clearContents()
-        pasteboard.setString(previous ?? "", forType: .string)
         return nil
     }
 
     // MARK: - Transcription APIs
     private func transcribeBatch(_ audioData: [Int16], with provider: TranscriptionProvider) async throws -> String {
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString + ".wav")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try writeWAV(audioData: audioData, to: tempURL)
+        let audio = wavData(audioData)
         switch provider {
         case .groq:
-            return try await transcribeWithGroq(audioURL: tempURL)
+            return try await transcribeWithGroq(audio: audio)
         case .elevenLabs, .elevenLabsLive:
-            return try await transcribeWithElevenLabs(audioURL: tempURL)
+            return try await transcribeWithElevenLabs(audio: audio)
         }
     }
 
-    private func transcribeWithGroq(audioURL: URL) async throws -> String {
+    private func transcribeWithGroq(audio: Data) async throws -> String {
         guard let apiKey = apiKeys[.groq] else {
             throw DictateError.noApiKey(.groq)
         }
@@ -818,7 +906,7 @@ class DictateManager: ObservableObject {
         if !vocabulary.isEmpty {
             form.addField("prompt", "Context terms: " + vocabulary.joined(separator: ", ") + ".")
         }
-        form.addFile("file", filename: "audio.wav", contentType: "audio/wav", data: try Data(contentsOf: audioURL))
+        form.addFile("file", filename: "audio.wav", contentType: "audio/wav", data: audio)
 
         var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!)
         request.httpMethod = "POST"
@@ -831,13 +919,12 @@ class DictateManager: ObservableObject {
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private func transcribeWithElevenLabs(audioURL: URL) async throws -> String {
-        let audio = try Data(contentsOf: audioURL)
+    private func transcribeWithElevenLabs(audio: Data) async throws -> String {
         do {
             return try await elevenLabsRequest(audio: audio, includeKeyterms: true)
         } catch DictateError.apiError(_, let status, let body) where status == 400 && body.contains("keyword") {
             // A vocabulary term ElevenLabs rejects must not block the dictation.
-            appLog.error("ElevenLabs rejected keyterms, retrying without: \(body, privacy: .public)")
+            appLog.error("ElevenLabs rejected keyterms, retrying without them")
             return try await elevenLabsRequest(audio: audio, includeKeyterms: false)
         }
     }
@@ -973,7 +1060,7 @@ class DictateManager: ObservableObject {
         SoundGenerator.shared.playStopSound()
     }
 
-    private func writeWAV(audioData: [Int16], to url: URL) throws {
+    private func wavData(_ audioData: [Int16]) -> Data {
         var header = WAVHeader(
             chunkSize: UInt32(36 + audioData.count * 2),
             subchunk2Size: UInt32(audioData.count * 2)
@@ -985,7 +1072,7 @@ class DictateManager: ObservableObject {
             data.append(buffer)
         }
 
-        try data.write(to: url)
+        return data
     }
 
     private func showNotification(title: String, body: String) {

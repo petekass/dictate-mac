@@ -101,3 +101,64 @@ enum FocusedText {
         return ref as? String
     }
 }
+
+/// Snapshot on release, before the network round trip. Some apps expose only a PID.
+@MainActor
+struct PasteTarget {
+    let pid: pid_t
+    private let window: AXUIElement?
+    private let field: AXUIElement?
+
+    init?() {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != getpid() else { return nil }
+        self.pid = pid
+        window = Self.focusedWindow(pid)
+        field = FocusedText.element()
+    }
+
+    private static func focusedWindow(_ pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return (ref as! AXUIElement)
+    }
+
+    func isCurrent() -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        if let window, Self.focusedWindow(pid) != window { return false }
+        if let field, FocusedText.element() != field { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+}
+
+/// Preserve every representation of every item, including file URLs and rich text.
+/// If an owner cannot supply a promised format, leave the original pasteboard alone.
+@MainActor
+struct ClipboardSnapshot {
+    private let items: [NSPasteboardItem]
+    let changeCount: Int
+
+    init?(_ board: NSPasteboard) {
+        changeCount = board.changeCount
+        var copies: [NSPasteboardItem] = []
+        guard let originals = board.pasteboardItems else { return nil }
+        for item in originals {
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), copy.setData(data, forType: type) else { return nil }
+            }
+            copies.append(copy)
+        }
+        guard board.changeCount == changeCount else { return nil }
+        items = copies
+    }
+
+    func restore(_ board: NSPasteboard, ifUnchangedSince written: Int) {
+        guard board.changeCount == written else { return }
+        board.clearContents()
+        if !items.isEmpty { board.writeObjects(items) }
+    }
+}

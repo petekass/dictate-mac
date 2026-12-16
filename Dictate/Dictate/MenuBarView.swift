@@ -92,6 +92,18 @@ private struct MainMenuContent: View {
 
             Divider()
 
+            if manager.canRetry {
+                HStack {
+                    Button("Retry to History", action: manager.retryRecording)
+                    Spacer()
+                    Button("Discard", action: manager.discardRetry)
+                }
+                .disabled(manager.isRecording || manager.isProcessing)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
             MenuPageButton(
                 title: "History",
                 subtitle: manager.history.isEmpty ? "No transcriptions yet" : latestHistoryPreview,

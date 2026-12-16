@@ -136,7 +136,7 @@ enum AudioInputDevices {
 class AudioRecorder {
     private var audioEngine: AVAudioEngine?
     private var audioBuffer: [Int16] = []
-    private var receivedChunks = 0
+    private var lastChunkTime: TimeInterval = 0
     private let sampleRate: Double = 16000
     private let lock = NSLock()
     private var configObserver: NSObjectProtocol?
@@ -148,7 +148,7 @@ class AudioRecorder {
     /// Receives each converted 16 kHz chunk on the audio thread (used for live streaming).
     /// Must only hand the samples off, never block.
     var onSamples: (([Int16]) -> Void)?
-    /// Called on the main thread when the microphone delivered nothing shortly after start.
+    /// Called on the main thread when the microphone stopped delivering buffers.
     var onStall: ((String) -> Void)?
 
     /// The device the current (or last) recording uses.
@@ -161,11 +161,14 @@ class AudioRecorder {
         restarts = 0
         lock.lock()
         audioBuffer = []
-        receivedChunks = 0
+        lastChunkTime = ProcessInfo.processInfo.systemUptime
         lock.unlock()
 
         let engine = AVAudioEngine()
         try configure(engine)
+        lock.lock()
+        lastChunkTime = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
         audioEngine = engine
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
@@ -213,14 +216,15 @@ class AudioRecorder {
         guard let device else { throw AudioRecorderError.noInputDevice }
         deviceName = device.name
 
-        if device.id != AudioInputDevices.defaultInput()?.id, let unit = inputNode.audioUnit {
+        if device.id != AudioInputDevices.defaultInput()?.id {
+            guard let unit = inputNode.audioUnit else { throw AudioRecorderError.noInputDevice }
             var id = device.id
             let status = AudioUnitSetProperty(
                 unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                 &id, UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             if status != noErr {
-                appLog.error("selecting input \(device.name, privacy: .public) failed: \(status)")
+                throw AudioRecorderError.startFailed(device.name, NSError(domain: NSOSStatusErrorDomain, code: Int(status)))
             }
         }
 
@@ -263,7 +267,7 @@ class AudioRecorder {
             let chunk = Array(UnsafeBufferPointer(start: int16Data[0], count: Int(converted.frameLength)))
             self.lock.lock()
             self.audioBuffer.append(contentsOf: chunk)
-            self.receivedChunks += 1
+            self.lastChunkTime = ProcessInfo.processInfo.systemUptime
             self.lock.unlock()
             self.onSamples?(chunk)
         }
@@ -292,27 +296,32 @@ class AudioRecorder {
         engine.stop()
         do {
             try configure(engine)
-            watchForStall(generation: generation)
+            lock.lock()
+            lastChunkTime = ProcessInfo.processInfo.systemUptime
+            lock.unlock()
         } catch {
             appLog.error("restarting input failed: \(error.localizedDescription, privacy: .public)")
             onStall?(deviceName)
         }
     }
 
-    /// Bluetooth inputs sometimes "start" without ever delivering audio. Notice that within a
-    /// second instead of after the user has finished speaking.
+    // Monitor buffer delivery throughout the recording. Quiet speech and pauses
+    // still deliver buffers, so they never count as a device failure.
     private func watchForStall(generation: Int) {
         lock.lock()
-        let before = receivedChunks
+        let deadline = lastChunkTime + 1.2
         lock.unlock()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.generation == generation, self.audioEngine != nil else { return }
             self.lock.lock()
-            let received = self.receivedChunks
+            let stalled = ProcessInfo.processInfo.systemUptime - self.lastChunkTime >= 1.2
             self.lock.unlock()
-            if received == before {
-                appLog.error("no audio from \(self.deviceName, privacy: .public) after start")
+            if stalled {
+                appLog.error("microphone stopped delivering audio")
                 self.onStall?(self.deviceName)
+            } else {
+                self.watchForStall(generation: generation)
             }
         }
     }
