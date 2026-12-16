@@ -148,6 +148,9 @@ class DictateManager: ObservableObject {
     @Published var provider: TranscriptionProvider = .groq {
         didSet { saveConfig() }
     }
+    @Published var microphone: MicrophoneChoice = .builtIn {
+        didSet { saveConfig() }
+    }
     @Published private(set) var lastIssue: DictateIssue?
 
     // MARK: - Computed Properties
@@ -207,6 +210,9 @@ class DictateManager: ObservableObject {
         loadConfig()
         loadVocabulary()
         requestNotificationPermission()
+        audioRecorder.onStall = { [weak self] device in
+            self?.handleMicrophoneStall(device)
+        }
     }
 
     private func requestNotificationPermission() {
@@ -263,6 +269,7 @@ class DictateManager: ObservableObject {
         language = Language(rawValue: config.language ?? "") ?? .auto
         hotkey = DictationHotkey(rawValue: config.hotkey ?? "") ?? .leftOption
         provider = TranscriptionProvider(rawValue: config.provider ?? "") ?? .groq
+        microphone = MicrophoneChoice(rawValue: config.microphone ?? "") ?? .builtIn
     }
 
     private func saveConfig() {
@@ -272,7 +279,8 @@ class DictateManager: ObservableObject {
             saveToClipboard: saveToClipboard,
             hotkey: hotkey.rawValue,
             provider: provider.rawValue,
-            learn: learnFromCorrections
+            learn: learnFromCorrections,
+            microphone: microphone.rawValue
         )
         do {
             let data = try JSONEncoder().encode(config)
@@ -387,7 +395,30 @@ class DictateManager: ObservableObject {
         if provider == .elevenLabsLive {
             startLiveTranscription()
         }
-        audioRecorder.startRecording()
+        do {
+            try audioRecorder.startRecording(microphone: microphone)
+        } catch {
+            abortRecording()
+            reportIssue("Microphone failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// The microphone delivered no audio: stop now instead of after the user has spoken.
+    private func handleMicrophoneStall(_ device: String) {
+        guard isRecording else { return }
+        abortRecording()
+        let hint = microphone == .system
+            ? " Bluetooth headsets often fail here; choose Microphone → Mac Microphone."
+            : ""
+        reportIssue("\(device) delivers no audio. Try again.\(hint)")
+    }
+
+    private func abortRecording() {
+        isRecording = false
+        isHandsFree = false
+        _ = audioRecorder.stopRecording()
+        endLiveTranscription()
+        setKeyCaptureActive?(false)
     }
 
     private func startLiveTranscription() {
@@ -1022,6 +1053,7 @@ struct Config: Codable {
     var hotkey: String?
     var provider: String?
     var learn: Bool?
+    var microphone: String?
 
     enum CodingKeys: String, CodingKey {
         case correct
@@ -1030,15 +1062,17 @@ struct Config: Codable {
         case hotkey
         case provider
         case learn
+        case microphone
     }
 
-    init(correct: Bool, language: String?, saveToClipboard: Bool, hotkey: String?, provider: String?, learn: Bool?) {
+    init(correct: Bool, language: String?, saveToClipboard: Bool, hotkey: String?, provider: String?, learn: Bool?, microphone: String?) {
         self.correct = correct
         self.language = language
         self.saveToClipboard = saveToClipboard
         self.hotkey = hotkey
         self.provider = provider
         self.learn = learn
+        self.microphone = microphone
     }
 
     init(from decoder: Decoder) throws {
@@ -1049,6 +1083,7 @@ struct Config: Codable {
         hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? nil
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? nil
         learn = try c.decodeIfPresent(Bool.self, forKey: .learn)
+        microphone = try c.decodeIfPresent(String.self, forKey: .microphone)
     }
 }
 

@@ -55,6 +55,7 @@ cp -R ~/Library/Developer/Xcode/DerivedData/Dictate-*/Build/Products/Release/Dic
   - **Save to Clipboard** — keep transcribed text in clipboard instead of restoring previous content
   - **Engine** — Groq Whisper, ElevenLabs Scribe, or ElevenLabs Live (streaming with live preview)
   - **Language** — Auto / German / English
+  - **Microphone** — Mac Microphone (default) or System Default. The default keeps AirPods and other Bluetooth headphones in high-quality playback mode; with the lid closed it uses the system default
   - **Hotkey** — choose Left Option or Fn for push-to-talk
 
 ### Menu Bar Icons
@@ -98,7 +99,7 @@ Saved at `~/.dictate-vocab.json`.
 
 Settings saved at `~/.dictate-config.json`:
 ```json
-{ "correct": false, "language": null, "save_to_clipboard": false, "hotkey": "left_option", "provider": "groq" }
+{ "correct": false, "language": null, "save_to_clipboard": false, "hotkey": "left_option", "provider": "groq", "microphone": "builtin" }
 ```
 
 API keys saved at `~/.groq-api-key` and `~/.elevenlabs-api-key`. Auto-Correct always runs through Groq.
@@ -108,6 +109,9 @@ API keys saved at `~/.groq-api-key` and `~/.elevenlabs-api-key`. Auto-Correct al
 ### Text not pasting
 1. Enable **Accessibility** permission for Dictate.app
 2. Enable **Automation** permission for System Events (System Settings → Privacy & Security → Automation → Dictate → System Events)
+
+### AirPods: no audio or poor quality
+Keep **Microphone** on **Mac Microphone**. Recording from AirPods switches them into Bluetooth headset mode, which sounds worse and sometimes delivers no audio at all. If a microphone stays silent, Dictate stops within about a second and shows an error.
 
 ### "API Key missing"
 Click the menu bar icon → "Set" → enter your Groq API key.

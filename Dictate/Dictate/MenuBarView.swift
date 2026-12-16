@@ -134,6 +134,16 @@ private struct MainMenuContent: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
 
+            Picker("Microphone", selection: $manager.microphone) {
+                ForEach(MicrophoneChoice.allCases, id: \.self) { choice in
+                    Text(choice.label).tag(choice)
+                }
+            }
+            .pickerStyle(.menu)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .help("Mac Microphone keeps AirPods and other Bluetooth headphones in high-quality playback mode. Falls back to the system default when the lid is closed.")
+
             Picker("Language", selection: $manager.language) {
                 Text("Auto").tag(Language.auto)
                 Text("Deutsch").tag(Language.de)
